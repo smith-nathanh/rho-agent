@@ -6,8 +6,9 @@ to Responses input items for each request. Requests are stateless
 on the assistant message and sent back on the next request, so the trace file
 alone is enough to continue a session.
 
-Servers without a Responses endpoint are served by ``ChatCompletionsClient``;
-see ``ModelClient`` for how the endpoint is chosen.
+Servers without a Responses endpoint are served by ``ChatCompletionsClient``,
+and Anthropic's Messages API by ``AnthropicMessagesClient``; see ``ModelClient``
+for how the endpoint is chosen.
 """
 
 from __future__ import annotations
@@ -30,13 +31,20 @@ from .pricing import Prices, call_cost, can_price, prices_from_env
 API_KEY_ENV = "RHO_AGENT_API_KEY"
 BASE_URL_ENV = "RHO_AGENT_BASE_URL"
 MODEL_ENV = "RHO_AGENT_MODEL"
+API_ENV = "RHO_AGENT_API"
 DEFAULT_MODEL = "gpt-6.1-terra"
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 OPENAI_ENDPOINT = "https://api.openai.com/v1"
+_APIS = ("responses", "chat", "anthropic")
 
 
 def default_model() -> str:
-    """``RHO_AGENT_MODEL``, or the built-in default."""
-    return os.getenv(MODEL_ENV) or DEFAULT_MODEL
+    """``RHO_AGENT_MODEL``, or the built-in default for the configured API."""
+    if model := os.getenv(MODEL_ENV):
+        return model
+    if os.getenv(API_ENV) == "anthropic" or _is_anthropic_host(os.getenv(BASE_URL_ENV)):
+        return DEFAULT_ANTHROPIC_MODEL
+    return DEFAULT_MODEL
 
 
 class MissingApiKeyError(RuntimeError):
@@ -45,7 +53,8 @@ class MissingApiKeyError(RuntimeError):
     def __init__(self) -> None:
         super().__init__(
             f"Missing API key. Set {API_KEY_ENV} to your provider's key "
-            f"(and {BASE_URL_ENV} to its endpoint if it is not OpenAI)."
+            f"(and {BASE_URL_ENV} to its endpoint if it is not OpenAI, or "
+            f"{API_ENV}=anthropic for Anthropic)."
         )
 
 
@@ -240,7 +249,11 @@ def _assistant_items(msg: Message) -> list[dict[str, Any]]:
     """
     calls = {tc.get("id"): tc for tc in msg.tool_calls or []}
     items: list[dict[str, Any]] = []
-    if msg.response_items:
+    # Items stored by another backend (Anthropic thinking blocks) cannot be
+    # replayed here; the chat fields carry the text and tool calls instead.
+    if msg.response_items and all(
+        i.get("type") in _RESPONSES_ITEM_TYPES for i in msg.response_items
+    ):
         for item in msg.response_items:
             if item.get("type") == "function_call":
                 tool_call = calls.pop(item.get("call_id"), None)
@@ -254,6 +267,9 @@ def _assistant_items(msg: Message) -> list[dict[str, Any]]:
             items.append({"role": "assistant", "content": text})
     items.extend(_function_call_item(tc) for tc in calls.values())
     return items
+
+
+_RESPONSES_ITEM_TYPES = frozenset({"reasoning", "message", "function_call"})
 
 
 def to_response_input(messages: list[Message]) -> list[dict[str, Any]]:
@@ -462,10 +478,15 @@ _NO_ENDPOINT_STATUSES = frozenset({404, 405})
 
 def _requested_api(api: str | None) -> str | None:
     """The endpoint pinned by ``api`` or ``RHO_AGENT_API``, if any."""
-    api = api or os.getenv("RHO_AGENT_API")
-    if api and api not in ("responses", "chat"):
-        raise ValueError(f"api must be 'responses' or 'chat', got {api!r}")
+    api = api or os.getenv(API_ENV)
+    if api and api not in _APIS:
+        raise ValueError(f"api must be 'responses', 'chat' or 'anthropic', got {api!r}")
     return api or None
+
+
+def _is_anthropic_host(base_url: str | None) -> bool:
+    host = (urlparse(base_url or "").hostname or "").lower()
+    return host == "anthropic.com" or host.endswith(".anthropic.com")
 
 
 def _is_openrouter_host(base_url: str | None) -> bool:
@@ -493,6 +514,9 @@ class ModelClient:
       and llama.cpp only implement Chat Completions.
     - ``api="responses"`` or ``api="chat"`` (or the ``RHO_AGENT_API``
       environment variable) pins the endpoint, with no fallback.
+    - ``api="anthropic"``, or a base URL on ``anthropic.com``, sends every call
+      to Anthropic's Messages API (``/v1/messages``) instead. It needs the
+      ``anthropic`` extra.
 
     Responses requests are stateless (``store=False``). The reasoning items a
     model returns come back on the ``done`` event as ``response_items``; the
@@ -517,24 +541,44 @@ class ModelClient:
         self._temperature = temperature
         self._reasoning_effort = reasoning_effort
         self._response_format = response_format
+        # The Anthropic client keeps its own default (10 minutes) unless one is given.
+        anthropic_timeout = timeout
         # For flex processing, use longer timeout (15 min) per OpenAI docs
         if timeout is None:
             timeout = 900.0 if service_tier == "flex" else 60.0
         self._base_url = base_url or os.getenv(BASE_URL_ENV) or ""
+        requested = _requested_api(api)
+        if requested is None and _is_anthropic_host(self._base_url):
+            requested = "anthropic"
         api_key = api_key or os.getenv(API_KEY_ENV)
         if not api_key:
             if not self._base_url:
                 raise MissingApiKeyError()
             # A server of your own (vLLM, Ollama, ...) may need no key at all.
             api_key = "none"
-        # Both are always passed, so the SDK never falls back to OPENAI_API_KEY
-        # or OPENAI_BASE_URL from the environment.
-        self._client = AsyncOpenAI(
-            base_url=self._base_url or OPENAI_ENDPOINT,
-            api_key=api_key,
-            timeout=timeout,
-            max_retries=8,
-        )
+        self._anthropic: Any | None = None
+        self._client: Any | None = None
+        if requested == "anthropic":
+            from .anthropic_messages import AnthropicMessagesClient
+
+            self._anthropic = AnthropicMessagesClient(
+                model,
+                api_key=api_key,
+                base_url=self._base_url or None,
+                timeout=anthropic_timeout,
+                reasoning_effort=reasoning_effort,
+                response_format=response_format,
+                streaming=streaming,
+            )
+        else:
+            # Both are always passed, so the SDK never falls back to
+            # OPENAI_API_KEY or OPENAI_BASE_URL from the environment.
+            self._client = AsyncOpenAI(
+                base_url=self._base_url or OPENAI_ENDPOINT,
+                api_key=api_key,
+                timeout=timeout,
+                max_retries=8,
+            )
         self._model = model
         self._service_tier = service_tier
         self._streaming = streaming
@@ -544,7 +588,6 @@ class ModelClient:
         self._openrouter = _is_openrouter_host(self._base_url)
 
         self._send_include = True
-        requested = _requested_api(api)
         self._chat: Any | None = None
         # Only a non-OpenAI server with no pinned endpoint may lack /v1/responses.
         self._can_fall_back = requested is None and not _is_openai_host(self._base_url)
@@ -553,7 +596,9 @@ class ModelClient:
 
     @property
     def api(self) -> str:
-        """The endpoint in use: ``"responses"`` or ``"chat"``."""
+        """The endpoint in use: ``"responses"``, ``"chat"`` or ``"anthropic"``."""
+        if self._anthropic is not None:
+            return "anthropic"
         return "chat" if self._chat is not None else "responses"
 
     @property
@@ -562,6 +607,15 @@ class ModelClient:
 
     async def list_models(self) -> list[CatalogModel]:
         """Discover models using the same endpoint and key as generation."""
+        if self._anthropic is not None:
+            entries = await self._anthropic.list_models()
+            return parse_catalog(
+                {"data": entries},
+                openrouter=False,
+                openai=True,  # look prices up in the built-in tables
+                prices=self._prices,
+                service_tier=self._service_tier,
+            )
         payload = await self._client.get(
             "/models", cast_to=object, options={"timeout": 5.0, "max_retries": 0}
         )
@@ -576,6 +630,8 @@ class ModelClient:
     def set_model(self, model: str) -> None:
         """Use a different model on the current connection."""
         self._model = model
+        if self._anthropic is not None:
+            self._anthropic.set_model(model)
         if self._chat is not None:
             self._use_chat()
 
@@ -691,6 +747,10 @@ class ModelClient:
             yield event
 
     async def _stream_events(self, prompt: Prompt) -> AsyncIterator[StreamEvent]:
+        if self._anthropic is not None:
+            async for event in self._anthropic.stream(prompt):
+                yield event
+            return
         if self._chat is not None:
             async for event in self._chat.stream(prompt):
                 yield event
@@ -833,6 +893,8 @@ class ModelClient:
         return text, self._priced(usage)
 
     async def _complete(self, messages: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+        if self._anthropic is not None:
+            return await self._anthropic.complete(messages)
         if self._chat is not None:
             return await self._chat.complete(messages)
         history = [
@@ -870,6 +932,8 @@ class ModelClient:
         return text, self._priced(usage)
 
     async def _complete_prompt(self, prompt: Prompt) -> tuple[str, dict[str, Any]]:
+        if self._anthropic is not None:
+            return await self._anthropic.complete_prompt(prompt)
         if self._chat is not None:
             return await self._chat.complete_prompt(prompt)
         try:

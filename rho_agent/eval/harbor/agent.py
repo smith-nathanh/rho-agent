@@ -172,7 +172,8 @@ class RhoAgent(BaseInstalledAgent):
     )
 
     # The runner uses rho-agent's own ModelClient: the Responses API, falling
-    # back to Chat Completions on servers without it. Harbor hands the
+    # back to Chat Completions on servers without it, or Anthropic's Messages
+    # API for anthropic/ models (RHO_AGENT_API=anthropic). Harbor hands the
     # provider's key and endpoint to the container as RHO_AGENT_API_KEY and
     # RHO_AGENT_BASE_URL, the variables ModelClient reads.
     MODEL_CONNECTION = ModelConnectionSpec(
@@ -180,8 +181,12 @@ class RhoAgent(BaseInstalledAgent):
         supported_api_formats=[
             ModelApiFormat.OPENAI_RESPONSES,
             ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
+            ModelApiFormat.ANTHROPIC_MESSAGES,
         ],
-        default_api_format_by_provider={"default": ModelApiFormat.OPENAI_RESPONSES},
+        default_api_format_by_provider={
+            "anthropic": ModelApiFormat.ANTHROPIC_MESSAGES,
+            "default": ModelApiFormat.OPENAI_RESPONSES,
+        },
         agent_provider_access=ProviderAccess(
             api_key_candidate_names=["RHO_AGENT_API_KEY"],
             base_url_candidate_names=["RHO_AGENT_BASE_URL"],
@@ -228,9 +233,15 @@ class RhoAgent(BaseInstalledAgent):
         its own minimal git first on PATH, and that git cannot run the
         ``git submodule`` step of uv's git install.
 
-        The ``mcp`` extra is added when the task has MCP servers.
+        The ``mcp`` extra is added when the task has MCP servers, and the
+        ``anthropic`` extra when the model is called through the Messages API.
         """
-        name = "rho-agent[mcp]" if self.mcp_servers else "rho-agent"
+        extras = []
+        if self._uses_messages_api():
+            extras.append("anthropic")
+        if self.mcp_servers:
+            extras.append("mcp")
+        name = f"rho-agent[{','.join(extras)}]" if extras else "rho-agent"
         if self.options.install_source == "git":
             repo = self.options.repo_url
             github = _github_repo(repo)
@@ -241,6 +252,11 @@ class RhoAgent(BaseInstalledAgent):
             return f"{name} @ git+{repo}{ref}"
         pin = f"=={self._version}" if self._version else ""
         return f"{name}{pin}"
+
+    def _uses_messages_api(self) -> bool:
+        if not self.model_name:
+            return False
+        return self.model_connection.model_api_format == ModelApiFormat.ANTHROPIC_MESSAGES
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
@@ -325,6 +341,8 @@ class RhoAgent(BaseInstalledAgent):
             "RHO_AGENT_CONFIRM_DONE_MAX": str(opts.confirm_done_max),
             "RHO_AGENT_MAX_CALL_SECONDS": str(opts.max_call_seconds),
         }
+        if access.model_api_format == ModelApiFormat.ANTHROPIC_MESSAGES:
+            env["RHO_AGENT_API"] = "anthropic"
         if opts.enable_reviewer:
             env["RHO_AGENT_ENABLE_REVIEWER"] = "1"
             env["RHO_AGENT_REVIEWER_MAX_ITERATIONS"] = str(opts.reviewer_max_iterations)

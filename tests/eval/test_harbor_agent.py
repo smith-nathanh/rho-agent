@@ -359,3 +359,21 @@ async def test_run_passes_mcp_servers_as_json(
     ]
     # The mcp extra is installed only when there are servers.
     assert agent._package_spec().startswith("rho-agent[mcp] @ https://github.com/")
+
+
+def test_anthropic_models_use_the_messages_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-real")
+    agent = _agent(tmp_path, model_name="anthropic/claude-opus-5-5")
+    env = agent._runner_env()
+    assert env["RHO_AGENT_API"] == "anthropic"
+    assert env["RHO_AGENT_API_KEY"] == "sk-ant-test-not-real"
+    assert env["RHO_AGENT_MODEL"] == "claude-opus-5-5"
+    assert agent._package_spec() == "rho-agent[anthropic]"
+
+
+def test_openai_models_do_not_set_the_anthropic_api(tmp_path: Path) -> None:
+    agent = _agent(tmp_path)
+    assert "RHO_AGENT_API" not in agent._runner_env()
+    assert agent._package_spec() == "rho-agent"
