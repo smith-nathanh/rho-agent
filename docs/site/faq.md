@@ -26,7 +26,7 @@ To pin the endpoint, set `RHO_AGENT_API` to `responses` or `chat`; there is then
 
 Yes. Install the `anthropic` extra and set `RHO_AGENT_API=anthropic` (or a `RHO_AGENT_BASE_URL` on `anthropic.com`). The model defaults to `claude-opus-5-5`. Calls go to the Messages API (`/v1/messages`):
 
-- **Thinking** is adaptive. `--reasoning-effort` sets `output_config.effort` (`low`, `medium`, `high`, `xhigh`, `max`; `minimal` and `none` become `low`). Claude Opus 5.5 defaults to `medium`, so set it for long agentic tasks. `temperature` is not sent, since current Claude models reject it.
+- **Thinking** is adaptive on Claude 4.6 and later. `--reasoning-effort` sets `output_config.effort` (`low`, `medium`, `high`, `xhigh`, `max`; `minimal` and `none` become `low`), lowered to the highest level a model has. Claude Opus 5.5 defaults to `medium`, so set it for long agentic tasks. Older models (Opus 4.5, Sonnet 4.5, Haiku 4.5) think only when an effort is set, with a thinking budget that follows it. `temperature` is not sent, since current Claude models reject it.
 - **Thinking blocks** come back signed, are saved with the assistant message in `trace.jsonl`, and are sent back unchanged, so a resumed session keeps its reasoning. A block is valid only for the history it was produced in: after compaction rho-agent drops the old blocks, and if the API still rejects one, rho-agent drops the blocks from that request and sends it again.
 - **Prompt caching** is on for every request, so each call reuses the cached system prompt, tools and history. Token counts include cached input, as on the other APIs.
 - **Refusals** (`stop_reason: refusal`) stop the run as a policy refusal, like OpenAI's cyber-policy refusals.

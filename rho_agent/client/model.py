@@ -636,8 +636,14 @@ class ModelClient:
             self._use_chat()
 
     def can_price(self) -> bool:
-        """Whether calls to this model can be priced, so a cost cap can work."""
-        return self._openrouter or can_price(self._model, self._prices)
+        """Whether calls to this model can be priced, so a cost cap can work.
+
+        OpenRouter reports each call's cost on the OpenAI APIs. Through its
+        Anthropic endpoint the price comes from the tables, as for Anthropic.
+        """
+        if self._openrouter and self._anthropic is None:
+            return True
+        return can_price(self._model, self._prices)
 
     def _priced(self, usage: dict[str, Any]) -> dict[str, Any]:
         """``usage`` with ``cost_usd`` filled in from the token counts."""

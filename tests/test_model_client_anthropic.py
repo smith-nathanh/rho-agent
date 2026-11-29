@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -14,8 +15,10 @@ httpx2 = pytest.importorskip("httpx2")
 
 from rho_agent.client import pricing
 from rho_agent.client.anthropic_messages import (
+    effort_for,
     is_anthropic_items,
     strip_thinking,
+    thinking_style,
     to_anthropic_effort,
     to_anthropic_format,
     to_anthropic_messages,
@@ -101,6 +104,7 @@ def _message(*content: NS, stop_reason: str = "end_turn", usage: Any = None, **k
         stop_reason=stop_reason,
         stop_details=kw.get("stop_details"),
         usage=usage or _usage(),
+        fail=kw.get("fail"),
     )
 
 
@@ -108,6 +112,12 @@ def _bad_request(text: str) -> Exception:
     request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
     response = httpx2.Response(400, request=request)
     return anthropic.BadRequestError(text, response=response, body=None)
+
+
+def _server_error(text: str = "overloaded") -> Exception:
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(529, request=request)
+    return anthropic.APIStatusError(text, response=response, body=None)
 
 
 def _events_for(message: NS) -> list[NS]:
@@ -134,6 +144,9 @@ class _Stream:
         async def gen():
             for event in _events_for(self._message):
                 yield event
+            # A connection lost after output has started.
+            if getattr(self._message, "fail", None) is not None:
+                raise self._message.fail
 
         return gen()
 
@@ -172,8 +185,10 @@ class _FakeMessages:
         return self._next(kwargs)
 
 
-def _client(*script: NS | Exception, **kwargs: Any) -> tuple[ModelClient, _FakeMessages]:
-    client = ModelClient(model="claude-opus-5-5", api_key="test-key", api="anthropic", **kwargs)
+def _client(
+    *script: NS | Exception, model: str = "claude-opus-5-5", **kwargs: Any
+) -> tuple[ModelClient, _FakeMessages]:
+    client = ModelClient(model=model, api_key="test-key", api="anthropic", **kwargs)
     messages = _FakeMessages(*script)
     client._anthropic._client = NS(messages=messages)
     return client, messages
@@ -532,11 +547,15 @@ def test_endpoint_choice(base_url: str | None, api: str | None, expected: str) -
 def test_anthropic_variables_are_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-be-used")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://wrong.example.com")
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "anthropic-beta: injected-2026")
     monkeypatch.setenv("RHO_AGENT_API_KEY", "rho-key")
     client = ModelClient(model="m", api="anthropic")
     sdk = client._anthropic.sdk_client
     assert sdk.api_key == "rho-key"
     assert str(sdk.base_url).rstrip("/") == "https://api.anthropic.com"
+    assert "anthropic-beta" not in sdk.default_headers
+    # Hidden only while the client is built, then put back for other tools.
+    assert os.environ["ANTHROPIC_CUSTOM_HEADERS"] == "anthropic-beta: injected-2026"
 
 
 def test_default_model_follows_the_api(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -702,3 +721,164 @@ async def test_compaction_drops_thinking_blocks(tmp_path: Path) -> None:
     sent = fake.requests[3]["messages"]
     assert all(block["type"] != "thinking" for m in sent for block in m["content"])
     assert any(block.get("text") == "Second answer." for m in sent for block in m["content"]), sent
+
+
+# ---------------------------------------------------------------------------
+# Older models, recoveries, and what is not retried
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "style"),
+    [
+        ("claude-opus-5-5", "adaptive"),
+        ("claude-opus-4-6", "adaptive"),
+        ("claude-future-9", "adaptive"),
+        ("claude-haiku-4-5-20251001", "budget"),
+        ("anthropic/claude-sonnet-4.5", "budget"),
+        ("claude-opus-4-20250514", "budget"),
+        ("claude-3-7-sonnet-20250219", "budget"),
+        ("claude-3-5-haiku-20241022", "none"),
+    ],
+)
+def test_thinking_style(model: str, style: str) -> None:
+    assert thinking_style(model) == style
+
+
+def test_effort_is_lowered_to_what_the_model_has() -> None:
+    assert effort_for("claude-opus-5-5", "xhigh") == "xhigh"
+    assert effort_for("claude-opus-4-6", "xhigh") == "high"
+    assert effort_for("claude-opus-4-6", "max") == "max"
+    assert effort_for("claude-opus-4-5", "max") == "high"
+    assert effort_for("claude-haiku-4-5", "high") is None
+    assert effort_for("claude-opus-5-5", None) is None
+
+
+async def test_budget_models_think_with_a_budget_and_no_effort() -> None:
+    client, fake = _client(
+        _message(_text("ok")),
+        _message(_text("ok")),
+        model="claude-haiku-4-5",
+        reasoning_effort="high",
+    )
+    await _collect(client, _prompt())
+    assert fake.requests[0]["thinking"] == {"type": "enabled", "budget_tokens": 16_384}
+    assert "output_config" not in fake.requests[0]
+
+    # Opus 4.5 takes both, its effort capped at high.
+    client.set_model("claude-opus-4-5")
+    client._anthropic._effort = "max"
+    await _collect(client, _prompt())
+    assert fake.requests[1]["thinking"] == {"type": "enabled", "budget_tokens": 32_000}
+    assert fake.requests[1]["output_config"] == {"effort": "high"}
+
+
+async def test_budget_models_without_effort_do_not_think() -> None:
+    client, fake = _client(_message(_text("ok")), model="claude-haiku-4-5")
+    await _collect(client, _prompt())
+    assert "thinking" not in fake.requests[0]
+
+
+async def test_rejected_settings_are_remembered_per_model() -> None:
+    client, fake = _client(
+        _bad_request("output_config.effort: Extra inputs are not permitted"),
+        _bad_request("thinking.type: 'adaptive' is not supported on this model"),
+        _message(_text("ok")),
+        _message(_text("ok")),
+        model="claude-custom-a",
+        reasoning_effort="high",
+    )
+    await _collect(client, _prompt())
+    assert fake.requests[0]["output_config"] == {"effort": "high"}
+    assert "output_config" not in fake.requests[1]
+    # The first retry failed on thinking only after effort was dropped.
+    assert fake.requests[1]["thinking"] == {"type": "adaptive"}
+    assert "thinking" not in fake.requests[2]
+
+    # Another model starts from the defaults.
+    client.set_model("claude-custom-b")
+    await _collect(client, _prompt())
+    assert fake.requests[3]["thinking"] == {"type": "adaptive"}
+    assert fake.requests[3]["output_config"] == {"effort": "high"}
+
+
+async def test_max_tokens_above_the_models_limit_is_lowered() -> None:
+    rejection = _bad_request(
+        "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens"
+    )
+    client, fake = _client(
+        rejection,
+        _message(_text("ok")),
+        _message(_text("ok")),
+        model="claude-opus-4-1",
+        reasoning_effort="max",
+    )
+    await _collect(client, _prompt())
+    await _collect(client, _prompt())
+    assert fake.requests[0]["max_tokens"] == 64_000
+    assert fake.requests[1]["max_tokens"] == 32_000
+    assert fake.requests[1]["thinking"] == {"type": "enabled", "budget_tokens": 30_976}
+    assert fake.requests[2]["max_tokens"] == 32_000
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_bad_request("messages: roles must alternate"), _server_error()],
+)
+async def test_other_failures_are_not_retried_here(failure: Exception) -> None:
+    client, fake = _client(failure, _message(_text("never sent")))
+    events = await _collect(client, _prompt())
+    assert len(fake.requests) == 1
+    assert events[-1].type == "error"
+    # The session retries transient errors; the client leaves them alone.
+    assert events[-1].error_kind == ("transient" if "overloaded" in str(failure) else "fatal")
+
+
+async def test_a_failure_after_output_started_is_not_resent() -> None:
+    stale = _bad_request("Invalid `signature` in `thinking` block")
+    client, fake = _client(_message(_text("partial"), fail=stale), _message(_text("again")))
+    events = await _collect(client, _prompt())
+    assert len(fake.requests) == 1
+    assert [e.type for e in events] == ["text", "error"]
+
+
+async def test_a_reply_cut_off_while_thinking_is_an_error() -> None:
+    client, _ = _client(_message(_thinking("SIG"), stop_reason="max_tokens"))
+    events = await _collect(client, _prompt())
+    assert events[-1].type == "error" and events[-1].error_kind == "transient"
+
+
+def test_openrouter_through_the_anthropic_api_is_priced_from_the_table() -> None:
+    priced = ModelClient(
+        model="anthropic/claude-opus-4.6",
+        base_url="https://openrouter.ai/api",
+        api_key="k",
+        api="anthropic",
+    )
+    assert priced.can_price()
+    assert priced._priced({"input_tokens": 1_000_000, "output_tokens": 0})["cost_usd"] == 5.0
+    unknown = ModelClient(
+        model="anthropic/claude-unlisted",
+        base_url="https://openrouter.ai/api",
+        api_key="k",
+        api="anthropic",
+    )
+    assert not unknown.can_price()
+
+
+def test_a_reported_cost_is_used() -> None:
+    usage = NS(**vars(_usage()), cost=0.42)
+    assert usage_of(usage)["cost_usd"] == 0.42
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5",
+        "claude-opus-4-5-20251101",
+        "anthropic.claude-opus-5-5",
+    ],
+)
+def test_dated_and_prefixed_ids_are_priced(model: str) -> None:
+    assert pricing.table_prices(model) is not None

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
@@ -99,12 +100,28 @@ def _anthropic_table() -> dict[str, Any]:
     return _table("anthropic_prices.json")
 
 
+_DATE_SUFFIX = re.compile(r"-\d{8}$")
+
+
+def claude_model_key(model: str) -> str:
+    """A Claude model name as the Anthropic table lists it.
+
+    Drops a provider prefix (``anthropic/``, Bedrock's ``anthropic.``) and a
+    date suffix, and writes dots as dashes: ``anthropic/claude-opus-4.6`` and
+    ``claude-haiku-4-5-20251001`` become ``claude-opus-4-6`` and
+    ``claude-haiku-4-5``.
+    """
+    name = model.split("/")[-1].lower().removeprefix("anthropic.")
+    return _DATE_SUFFIX.sub("", name.replace(".", "-"))
+
+
 def _table_entry(model: str) -> dict[str, Any] | None:
     """The built-in table entry for ``model``, with any provider prefix removed."""
-    if model.startswith("anthropic/"):
-        return _anthropic_table().get(model.removeprefix("anthropic/"))
-    name = model.removeprefix("openai/")
-    return _openai_table().get(name) or _anthropic_table().get(name)
+    if not model.startswith("anthropic/"):
+        entry = _openai_table().get(model.removeprefix("openai/"))
+        if entry is not None:
+            return entry
+    return _anthropic_table().get(claude_model_key(model))
 
 
 def table_prices(

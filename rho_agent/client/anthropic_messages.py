@@ -20,7 +20,9 @@ Needs the ``anthropic`` extra: ``pip install "rho-agent[anthropic]"``.
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -31,7 +33,9 @@ from .model import (
     StreamEvent,
     ToolCall,
     classify_error,
+    reported_cost,
 )
+from .pricing import claude_model_key as model_key
 
 ANTHROPIC_ENDPOINT = "https://api.anthropic.com"
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
@@ -47,11 +51,78 @@ _ANTHROPIC_ITEM_TYPES = _THINKING_TYPES | {"text", "tool_use"}
 
 # Responses reasoning efforts that Anthropic has no level for.
 _EFFORT_ALIASES = {"none": "low", "minimal": "low"}
-_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+_EFFORTS = frozenset(_EFFORT_ORDER)
+
+# Models before Claude 4.6 think only with a fixed budget
+# (``thinking: {type: "enabled", budget_tokens: N}``), and most of them take no
+# ``effort``. Everything else, including models released after this list was
+# written, uses adaptive thinking and the full effort range. Keys are model
+# names as ``pricing.claude_model_key`` writes them.
+_BUDGET_THINKING_MODELS = frozenset(
+    {
+        "claude-opus-4-5",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-1",
+        "claude-opus-4",
+        "claude-sonnet-4",
+        "claude-3-7-sonnet",
+    }
+)
+_EFFORT_LEVELS: dict[str, tuple[str, ...]] = {
+    "claude-opus-4-5": ("low", "medium", "high"),
+    "claude-opus-4-6": ("low", "medium", "high", "max"),
+    "claude-sonnet-4-6": ("low", "medium", "high", "max"),
+}
+# Thinking budget per effort, for models that need one.
+_THINKING_BUDGETS = {"low": 2_048, "medium": 8_192, "high": 16_384, "xhigh": 32_000, "max": 32_000}
+_MIN_THINKING_BUDGET = 1_024
+
+# "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens"
+_MAX_TOKENS_LIMIT = re.compile(r"max_tokens:\s*(\d+)\s*>\s*(\d+)")
+
+# The SDK reads ANTHROPIC_CUSTOM_HEADERS whatever it is passed; it is hidden
+# while a client is built. The lock keeps two builds from racing on it.
+_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
+_ENV_LOCK = threading.Lock()
+
+
+def thinking_style(model: str) -> str:
+    """``"adaptive"``, ``"budget"`` or ``"none"`` (Claude 3 models before 3.7)."""
+    key = model_key(model)
+    if key in _BUDGET_THINKING_MODELS:
+        return "budget"
+    if key.startswith("claude-3-"):
+        return "none"
+    return "adaptive"
+
+
+def effort_for(model: str, effort: str | None) -> str | None:
+    """The effort to send to ``model``: the requested level, lowered to the
+    highest one the model has, or None when the model takes no effort."""
+    if not effort:
+        return None
+    key = model_key(model)
+    if key in _EFFORT_LEVELS:
+        levels = _EFFORT_LEVELS[key]
+    elif thinking_style(model) == "adaptive":
+        levels = _EFFORT_ORDER
+    else:
+        return None
+    wanted = _EFFORT_ORDER.index(effort)
+    return max(
+        (level for level in levels if _EFFORT_ORDER.index(level) <= wanted), key=_EFFORT_ORDER.index
+    )
+
 
 # Tool-use IDs must match ^[a-zA-Z0-9_-]+$. IDs from another provider (a
 # session resumed on a different backend) may not.
 _BAD_ID_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
+
+# Sends of one request: the first, plus one per recovery (stale thinking,
+# output limit, effort, thinking setting).
+_MAX_ATTEMPTS = 5
 
 _ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost_usd": 0.0}
 
@@ -323,13 +394,18 @@ def usage_of(usage: Any) -> dict[str, Any]:
     read = _field(usage, "cache_read_input_tokens") or 0
     written = _field(usage, "cache_creation_input_tokens") or 0
     details = _field(usage, "output_tokens_details")
-    return {
+    result: dict[str, Any] = {
         "input_tokens": uncached + read + written,
         "output_tokens": _field(usage, "output_tokens") or 0,
         "cached_tokens": read,
         "cache_write_tokens": written,
         "reasoning_tokens": _field(details, "thinking_tokens") or 0,
     }
+    # A gateway such as OpenRouter may report what the call cost.
+    cost = reported_cost(usage)
+    if cost is not None:
+        result["cost_usd"] = cost
+    return result
 
 
 def _store_items(content: list[Any]) -> list[dict[str, Any]] | None:
@@ -408,6 +484,18 @@ def _stop_error(message: Any) -> StreamEvent | None:
             content="model_context_window_exceeded: the context window is full",
             error_kind="context_overflow",
         )
+    if reason == "max_tokens":
+        answered = any(
+            _field(b, "type") in ("text", "tool_use") for b in _field(message, "content") or []
+        )
+        if not answered:
+            # The whole output went on thinking. Thinking varies between
+            # attempts, so the call is worth retrying.
+            return StreamEvent(
+                type="error",
+                content="The response hit max_tokens while thinking, before any answer",
+                error_kind="transient",
+            )
     return None
 
 
@@ -419,12 +507,32 @@ def _is_stale_thinking_error(exc: BaseException) -> bool:
     return "signature" in text and "thinking" in text
 
 
+def _rejected_param(exc: BaseException, name: str) -> bool:
+    """A 400 whose message names request parameter ``name`` (and is not about a signature)."""
+    if getattr(exc, "status_code", None) != 400:
+        return False
+    text = str(exc).lower()
+    return name in text and "signature" not in text
+
+
+def _max_tokens_limit(exc: BaseException) -> int | None:
+    """The model's output limit, from a 400 rejecting ``max_tokens``."""
+    if getattr(exc, "status_code", None) != 400:
+        return None
+    match = _MAX_TOKENS_LIMIT.search(str(exc))
+    return int(match.group(2)) if match else None
+
+
 def _is_thinking_config_error(exc: BaseException) -> bool:
     """A 400 from a model that does not accept ``thinking: {type: "adaptive"}``."""
     if getattr(exc, "status_code", None) != 400:
         return False
     text = str(exc).lower()
-    return "thinking" in text and "signature" not in text and "adaptive" in text
+    return (
+        "thinking" in text
+        and "signature" not in text
+        and ("adaptive" in text or "budget_tokens" in text or "not supported" in text)
+    )
 
 
 def _signatures(messages: list[dict[str, Any]]) -> set[str]:
@@ -464,9 +572,11 @@ def _error_event(exc: BaseException) -> StreamEvent:
 class AnthropicMessagesClient:
     """Streaming client for ``/v1/messages``, with the same calls as ``ChatCompletionsClient``.
 
-    Every request asks for adaptive thinking and enables automatic prompt
-    caching, so each call reuses the cached system prompt, tools and history
-    from the one before. ``temperature`` is not sent: current models reject it.
+    Every request enables automatic prompt caching, so each call reuses the
+    cached system prompt, tools and history from the one before. Claude 4.6
+    and later get adaptive thinking; older models get a thinking budget when
+    an effort is set (see ``thinking_style`` and ``effort_for``).
+    ``temperature`` is not sent: current models reject it.
     """
 
     def __init__(
@@ -489,19 +599,29 @@ class AnthropicMessagesClient:
                 'pip install "rho-agent[anthropic]"'
             ) from e
         # The key and endpoint are always passed, so the SDK never falls back to
-        # ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL or a saved profile.
-        self._client = AsyncAnthropic(
-            api_key=api_key,
-            base_url=base_url or ANTHROPIC_ENDPOINT,
-            timeout=600.0 if timeout is None else timeout,
-            max_retries=8,
-        )
+        # ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL or a saved profile, and
+        # ANTHROPIC_CUSTOM_HEADERS is hidden from it.
+        with _ENV_LOCK:
+            hidden = os.environ.pop(_CUSTOM_HEADERS_ENV, None)
+            try:
+                self._client = AsyncAnthropic(
+                    api_key=api_key,
+                    base_url=base_url or ANTHROPIC_ENDPOINT,
+                    timeout=600.0 if timeout is None else timeout,
+                    max_retries=8,
+                )
+            finally:
+                if hidden is not None:
+                    os.environ[_CUSTOM_HEADERS_ENV] = hidden
         self._model = model
         self._effort = to_anthropic_effort(reasoning_effort)
         self._format = to_anthropic_format(response_format) if response_format else None
         self._streaming = streaming
         self._max_tokens = max_tokens
-        self._send_thinking = True
+        # What a model turned out not to accept, by model, learnt from 400s.
+        self._no_thinking: set[str] = set()
+        self._no_effort: set[str] = set()
+        self._output_limits: dict[str, int] = {}
         # Signatures of thinking blocks the API rejected; never sent again.
         self._stale: set[str] = set()
 
@@ -536,21 +656,26 @@ class AnthropicMessagesClient:
         structured: bool,
         streaming: bool,
     ) -> dict[str, Any]:
+        model = self._model
+        max_tokens = self._max_tokens or (STREAM_MAX_TOKENS if streaming else NON_STREAM_MAX_TOKENS)
+        if model in self._output_limits:
+            max_tokens = min(max_tokens, self._output_limits[model])
         kwargs: dict[str, Any] = {
-            "model": self._model,
-            "max_tokens": self._max_tokens
-            or (STREAM_MAX_TOKENS if streaming else NON_STREAM_MAX_TOKENS),
+            "model": model,
+            "max_tokens": max_tokens,
             "messages": messages,
             # Caches the longest prefix of each request for the next one.
             "cache_control": {"type": "ephemeral"},
         }
         if prompt is not None and prompt.system:
             kwargs["system"] = prompt.system
-        if self._send_thinking:
-            kwargs["thinking"] = {"type": "adaptive"}
+        thinking = self._thinking(max_tokens)
+        if thinking is not None:
+            kwargs["thinking"] = thinking
         output_config: dict[str, Any] = {}
-        if self._effort:
-            output_config["effort"] = self._effort
+        effort = None if model in self._no_effort else effort_for(model, self._effort)
+        if effort:
+            output_config["effort"] = effort
         if structured and self._format:
             output_config["format"] = self._format
         if output_config:
@@ -562,8 +687,32 @@ class AnthropicMessagesClient:
                 kwargs["tool_choice"] = choice
         return kwargs
 
+    def _thinking(self, max_tokens: int) -> dict[str, Any] | None:
+        """The ``thinking`` setting for the current model, or None to leave it out.
+
+        Models with a fixed thinking budget think only when an effort is set,
+        as they do by default; the budget follows the effort and stays below
+        ``max_tokens``.
+        """
+        model = self._model
+        if model in self._no_thinking:
+            return None
+        style = thinking_style(model)
+        if style == "adaptive":
+            return {"type": "adaptive"}
+        if style == "budget" and self._effort:
+            budget = min(_THINKING_BUDGETS[self._effort], max_tokens - _MIN_THINKING_BUDGET)
+            if budget >= _MIN_THINKING_BUDGET:
+                return {"type": "enabled", "budget_tokens": budget}
+        return None
+
     def _recover(self, exc: BaseException, kwargs: dict[str, Any]) -> bool:
-        """Adjust ``kwargs`` after a rejected request; True if it is worth sending again."""
+        """Adjust ``kwargs`` after a rejected request; True if it is worth sending again.
+
+        What a model rejects is remembered for that model only, so switching
+        models starts again from the defaults.
+        """
+        model = kwargs["model"]
         if _is_stale_thinking_error(exc):
             carried = _signatures(kwargs["messages"])
             if not carried:
@@ -571,8 +720,29 @@ class AnthropicMessagesClient:
             self._stale |= carried
             kwargs["messages"] = _without_thinking(kwargs["messages"])
             return True
-        if _is_thinking_config_error(exc) and "thinking" in kwargs:
-            self._send_thinking = False
+        limit = _max_tokens_limit(exc)
+        if limit is not None and limit < kwargs["max_tokens"]:
+            self._output_limits[model] = limit
+            kwargs["max_tokens"] = limit
+            thinking = kwargs.get("thinking") or {}
+            if thinking.get("type") == "enabled":
+                budget = min(thinking["budget_tokens"], limit - _MIN_THINKING_BUDGET)
+                if budget >= _MIN_THINKING_BUDGET:
+                    kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                else:
+                    kwargs.pop("thinking")
+            return True
+        output_config = kwargs.get("output_config") or {}
+        if "effort" in output_config and _rejected_param(exc, "effort"):
+            self._no_effort.add(model)
+            output_config = {k: v for k, v in output_config.items() if k != "effort"}
+            if output_config:
+                kwargs["output_config"] = output_config
+            else:
+                kwargs.pop("output_config")
+            return True
+        if "thinking" in kwargs and _is_thinking_config_error(exc):
+            self._no_thinking.add(model)
             kwargs.pop("thinking")
             return True
         return False
@@ -581,7 +751,7 @@ class AnthropicMessagesClient:
         """One request, streamed or not, returning the finished message."""
         from anthropic import APIStatusError
 
-        for _ in range(3):
+        for _ in range(_MAX_ATTEMPTS):
             try:
                 if self._streaming:
                     async with self._client.messages.stream(**kwargs) as stream:
@@ -609,7 +779,7 @@ class AnthropicMessagesClient:
         kwargs = self._request(prompt, self._history(prompt), structured=True, streaming=True)
         message: Any = None
         try:
-            for _ in range(3):
+            for _ in range(_MAX_ATTEMPTS):
                 emitted = False
                 try:
                     async with self._client.messages.stream(**kwargs) as stream:
