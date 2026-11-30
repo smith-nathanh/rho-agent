@@ -34,6 +34,23 @@ _MODEL_LIMITS: tuple[tuple[str, ModelLimits], ...] = (
     ("gpt-6", ModelLimits(context_window=400_000, price_tier_tokens=272_000)),
     ("gpt-5", ModelLimits(context_window=400_000)),
     ("gpt-oss", ModelLimits(context_window=128_000)),
+    # Claude Haiku 5.5 bills prompts above 100K tokens at 5x.
+    ("claude-haiku-5", ModelLimits(context_window=1_000_000, price_tier_tokens=100_000)),
+    ("claude-haiku-4", ModelLimits(context_window=200_000)),
+    # Claude 4.6 and later have a 1M window; earlier models 200K. Both
+    # spellings: Anthropic writes claude-opus-4-6, OpenRouter claude-opus-4.6.
+    ("claude-fable", ModelLimits(context_window=1_000_000)),
+    ("claude-mythos", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-5", ModelLimits(context_window=1_000_000)),
+    ("claude-sonnet-5", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-4-8", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-4.8", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-4-7", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-4.7", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-4-6", ModelLimits(context_window=1_000_000)),
+    ("claude-opus-4.6", ModelLimits(context_window=1_000_000)),
+    ("claude-sonnet-4-6", ModelLimits(context_window=1_000_000)),
+    ("claude-sonnet-4.6", ModelLimits(context_window=1_000_000)),
     ("claude", ModelLimits(context_window=200_000)),
 )
 

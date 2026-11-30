@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from ..client.catalog import CatalogModel
     from .agent import Agent
 
+from ..client.anthropic_messages import strip_thinking
 from ..client.model import Message, ModelCallError, Prompt, StreamEvent
 from ..sandbox.policy import Grant
 from ..tools.base import ToolInvocation
@@ -1314,7 +1315,7 @@ class Session:
         if trigger == "auto" and not aggressive:
             pruned_head, removed_chars = self._prune_tool_outputs(head)
             if removed_chars // 4 >= COMPACT_PRUNE_MIN_SAVING * max(tokens_before, 1):
-                self._state.replace_messages(pruned_head + tail)
+                self._state.replace_messages(strip_thinking(pruned_head + tail))
                 tokens_after = self._state.estimate_tokens(system_prompt)
                 # Scale the last real count by the estimated saving until the
                 # next model call reports a new one.
@@ -1426,7 +1427,9 @@ class Session:
         new_messages: list[dict[str, Any]] = self._user_messages_to_keep(head)
         new_messages.append({"role": "user", "content": SUMMARY_PREFIX + summary})
         new_messages.extend(tail)
-        self._state.replace_messages(new_messages)
+        # Thinking blocks are bound to the history they were produced in, which
+        # has just changed; sent back, the API would reject them.
+        self._state.replace_messages(strip_thinking(new_messages))
 
         tokens_after = self._state.estimate_tokens(system_prompt)
         # The last real input count describes the old history; use the estimate

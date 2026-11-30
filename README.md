@@ -107,7 +107,7 @@ uv tool install git+https://github.com/smith-nathanh/rho-agent
 uv add git+https://github.com/smith-nathanh/rho-agent
 ```
 
-rho-agent works with any OpenAI-compatible API and reads only its own `RHO_AGENT_*` variables (it never picks up `OPENAI_API_KEY`):
+rho-agent works with any OpenAI-compatible API and with Anthropic's Messages API, and reads only its own `RHO_AGENT_*` variables (it never picks up `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`):
 
 ```bash
 export RHO_AGENT_API_KEY=sk-...
@@ -125,6 +125,21 @@ export RHO_AGENT_MODEL=anthropic/claude-haiku-4.5
 ```
 
 Calls use the Responses API and fall back to Chat Completions automatically when a server doesn't expose Responses. See [Installation](docs/site/installation.md) for optional extras (MCP, databases, Daytona, OpenTelemetry) and the [FAQ](docs/site/faq.md) for provider details.
+
+</details>
+
+<details>
+<summary>Using Anthropic (Claude) directly</summary>
+
+Install the `anthropic` extra and set `RHO_AGENT_API=anthropic`. The model defaults to `claude-opus-5-5`.
+
+```bash
+uv tool install 'rho-agent[anthropic] @ git+https://github.com/smith-nathanh/rho-agent'
+export RHO_AGENT_API_KEY=sk-ant-...
+export RHO_AGENT_API=anthropic
+```
+
+Calls go to the Messages API (`/v1/messages`) with adaptive thinking and prompt caching on. `--reasoning-effort` sets the effort (`low`, `medium`, `high`, `xhigh` or `max`). See the [FAQ](docs/site/faq.md) for details.
 
 </details>
 

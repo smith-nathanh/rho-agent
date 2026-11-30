@@ -22,6 +22,18 @@ The Responses API (`/v1/responses`), the same as for OpenAI. OpenRouter, xAI, Gr
 
 To pin the endpoint, set `RHO_AGENT_API` to `responses` or `chat`; there is then no fallback. `RHO_AGENT_API=chat` skips the first failed request to a server you know has no Responses API. On the Chat Completions path, OpenAI's GPT-5.6 and GPT-6 models refuse tool calls unless reasoning is off, so use the Responses path for them.
 
+### Can I use Anthropic's API directly?
+
+Yes. Install the `anthropic` extra and set `RHO_AGENT_API=anthropic` (or a `RHO_AGENT_BASE_URL` on `anthropic.com`). The model defaults to `claude-opus-5-5`. Calls go to the Messages API (`/v1/messages`):
+
+- **Thinking** is adaptive on Claude 4.6 and later. `--reasoning-effort` sets `output_config.effort` (`low`, `medium`, `high`, `xhigh`, `max`; `minimal` and `none` become `low`), lowered to the highest level a model has. Claude Opus 5.5 defaults to `medium`, so set it for long agentic tasks. Older models (Opus 4.5, Sonnet 4.5, Haiku 4.5) think only when an effort is set, with a thinking budget that follows it. `temperature` is not sent, since current Claude models reject it.
+- **Thinking blocks** come back signed, are saved with the assistant message in `trace.jsonl`, and are sent back unchanged, so a resumed session keeps its reasoning. A block is valid only for the history it was produced in: after compaction rho-agent drops the old blocks, and if the API still rejects one, rho-agent drops the blocks from that request and sends it again.
+- **Prompt caching** is on for every request, so each call reuses the cached system prompt, tools and history. Token counts include cached input, as on the other APIs.
+- **Refusals** (`stop_reason: refusal`) stop the run as a policy refusal, like OpenAI's cyber-policy refusals.
+- **Forced tool use** is not available on current models; a forced `tool_choice` is sent as `auto`.
+
+In Harbor runs, `-m anthropic/<model>` uses the Messages API automatically.
+
 ### Do I need Docker?
 
 Not for normal usage. Docker is only required for running Harbor/TerminalBench evaluations, which execute tasks in isolated containers.

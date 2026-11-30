@@ -138,6 +138,10 @@ router = ModelClient(model="anthropic/claude-haiku-4.5", base_url="https://openr
 
 # Pin the endpoint, with no fallback
 local = ModelClient(model="gpt-oss-120b", base_url="http://localhost:8080/v1", api="chat")
+
+# Anthropic's Messages API (needs the anthropic extra)
+claude = ModelClient(model="claude-opus-5-5", api="anthropic", reasoning_effort="high")
+claude.api            # "anthropic"
 ```
 
 | Argument | Description |
@@ -145,7 +149,7 @@ local = ModelClient(model="gpt-oss-120b", base_url="http://localhost:8080/v1", a
 | `reasoning_effort` | Sent as `reasoning.effort`. When set, `temperature` is not sent |
 | `service_tier` | Passed through (`"flex"` also raises the request timeout to 15 minutes) |
 | `response_format` | A Chat Completions style `response_format`; converted to the Responses `text.format` |
-| `api` | `"responses"` or `"chat"` pins the endpoint. Default: Responses, falling back to Chat Completions if a non-OpenAI server answers `/v1/responses` with 404 or 405. The `RHO_AGENT_API` environment variable sets the same thing |
+| `api` | `"responses"` or `"chat"` pins the endpoint; `"anthropic"` uses Anthropic's Messages API (also chosen for a base URL on `anthropic.com`). Default: Responses, falling back to Chat Completions if a non-OpenAI server answers `/v1/responses` with 404 or 405. The `RHO_AGENT_API` environment variable sets the same thing |
 | `streaming` | `False` makes one non-streaming request per model call, for accounts or gateways that cannot stream a model |
 
 Requests are stateless (`store=False`, no `previous_response_id`): the full history is sent each time, so compaction, retries and resuming from `trace.jsonl` need nothing kept on OpenAI's side. The session still works with chat-format messages and tool definitions; `ModelClient` converts them for each request.

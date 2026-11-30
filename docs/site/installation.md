@@ -48,6 +48,7 @@ uv add 'rho-agent[db] @ git+https://github.com/smith-nathanh/rho-agent'
 uv add 'rho-agent[daytona] @ git+https://github.com/smith-nathanh/rho-agent'
 uv add 'rho-agent[otel] @ git+https://github.com/smith-nathanh/rho-agent'   # OpenTelemetry export
 uv add 'rho-agent[mcp] @ git+https://github.com/smith-nathanh/rho-agent'    # MCP server tools
+uv add 'rho-agent[anthropic] @ git+https://github.com/smith-nathanh/rho-agent'  # Anthropic Messages API
 ```
 
 ## Install from source (development)
@@ -77,13 +78,14 @@ rho-agent --help
 
 ### Model provider
 
-rho-agent reads only these three for the model connection. `OPENAI_API_KEY`, `OPENAI_BASE_URL` and `OPENAI_MODEL` are ignored, so a key set for another tool is never sent anywhere by accident.
+rho-agent reads only these for the model connection. `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` are ignored, so a key set for another tool is never sent anywhere by accident.
 
 | Variable | Default | Description |
 |---|---|---|
 | `RHO_AGENT_API_KEY` | — | API key from your provider. Required, except for a server of your own that needs none |
 | `RHO_AGENT_BASE_URL` | OpenAI | Your provider's OpenAI-compatible endpoint, e.g. `https://openrouter.ai/api/v1` |
-| `RHO_AGENT_MODEL` | `gpt-6.1-terra` | Default model, as your provider names it |
+| `RHO_AGENT_MODEL` | `gpt-6.1-terra` (`claude-opus-5-5` with `RHO_AGENT_API=anthropic`) | Default model, as your provider names it |
+| `RHO_AGENT_API` | — | Pin the API: `responses`, `chat`, or `anthropic` for Anthropic's Messages API (needs the `anthropic` extra). A base URL on `anthropic.com` selects `anthropic` too |
 
 ### Optional
 
@@ -100,6 +102,7 @@ rho-agent reads only these three for the model connection. `OPENAI_API_KEY`, `OP
 | `RHO_AGENT_SKILLS` | `1` | Set to `0` to stop listing `SKILL.md` skills |
 | `RHO_AGENT_PRICE_INPUT` | — | Price of input tokens, USD per million. Set with `RHO_AGENT_PRICE_OUTPUT` to price a model yourself |
 | `RHO_AGENT_PRICE_CACHED_INPUT` | input price | Price of cached input tokens, USD per million |
+| `RHO_AGENT_PRICE_CACHE_WRITE` | input price | Price of input tokens written to the prompt cache (Anthropic), USD per million |
 | `RHO_AGENT_PRICE_OUTPUT` | — | Price of output tokens, USD per million |
 
 ### Cost
@@ -108,6 +111,7 @@ Every call's cost is recorded in the session's usage and trace:
 
 - **OpenRouter** reports the cost of each call itself, and rho-agent uses that figure.
 - **OpenAI** reports only tokens, so rho-agent prices them from a built-in table of OpenAI models. The table has cached-input prices, the higher prices for prompts over a model's long-context threshold, and the flex and priority service tiers. It is regenerated from LiteLLM's public price list with `python scripts/update_prices.py`; nothing is fetched at runtime.
+- **Anthropic** also reports only tokens. rho-agent prices them from a built-in table of Claude models (`anthropic_prices.json`, edited by hand), including prompt-cache reads and writes.
 - **Any other server** has no known price. Set the `RHO_AGENT_PRICE_*` variables to price it yourself; they also override the table. Without them cost is reported as `0`, and a session with a cost cap warns that the cap cannot trigger.
 
 With OpenRouter, rho-agent also sends the session ID with every call (`x-session-id`), so OpenRouter's [Broadcast](https://openrouter.ai/docs/guides/features/broadcast) shows a whole session as one trace in tools such as LangSmith or Arize.

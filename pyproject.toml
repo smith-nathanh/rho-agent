@@ -79,8 +79,11 @@ otel = ["opentelemetry-proto>=1.30.0"]
 # MCP servers as agent tools (sse, streamable-http, stdio)
 mcp = ["mcp>=1.9,<2"]
 
+# Anthropic Messages API backend (RHO_AGENT_API=anthropic)
+anthropic = ["anthropic>=2.14.0"]
+
 # Everything
-all = ["rho-agent[db,excel,daytona,evals,harbor,mcp,otel]"]
+all = ["rho-agent[anthropic,db,excel,daytona,evals,harbor,mcp,otel]"]
 
 [dependency-groups]
 dev = [
